@@ -1,53 +1,48 @@
-from app.guardrails import redact_pii
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from typing import Optional
 
-app = FastAPI(title="Enterprise RAG Starter Kit", version="1.0.0")
-KNOWLEDGE_BASE: list[str] = []
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+from app.guardrails import redact_pii
+from app.store import add_document, get_total_chunks, search_documents
+
+app = FastAPI(title="Enterprise RAG Starter Kit")
 
 
 class IngestRequest(BaseModel):
-  text: str
+    text: str = Field(..., min_length=1, description="Raw document text to sanitize and index")
+    source: Optional[str] = Field("manual_ingest", description="Optional document source name or ID")
 
 
 class AskRequest(BaseModel):
-  question: str
+    question: str = Field(..., min_length=1, description="User question")
+    top_k: int = Field(3, ge=1, le=10, description="Number of relevant chunks to retrieve")
 
 
 @app.get("/health")
 def health_check():
-  return {"status": "ok", "documents_indexed": len(KNOWLEDGE_BASE)}
+    return {"status": "ok", "indexed_chunks": get_total_chunks()}
 
 
 @app.post("/ingest")
-def ingest_document(payload: IngestRequest):
-  if not payload.text.strip():
-    raise HTTPException(
-        status_code=400, detail="Document text cannot be empty."
-    )
-  sanitized = redact_pii(payload.text)
-  KNOWLEDGE_BASE.append(sanitized)
-  return {
-      "message": "Document sanitized and indexed.",
-      "sanitized_preview": sanitized,
-      "total_documents": len(KNOWLEDGE_BASE),
-  }
+def ingest_document(req: IngestRequest):
+    sanitized_text = redact_pii(req.text)
+    chunks_added = add_document(sanitized_text, source=req.source or "manual_ingest")
+    return {
+        "message": "Document sanitized, chunked, embedded, and indexed.",
+        "sanitized_preview": sanitized_text[:200],
+        "chunks_added": chunks_added,
+        "total_chunks": get_total_chunks(),
+    }
 
 
 @app.post("/ask")
-def ask_question(payload: AskRequest):
-  if not KNOWLEDGE_BASE:
-    return {"answer": "No documents indexed yet. Use /ingest first."}
-  safe_q = redact_pii(payload.question)
-  words = set(safe_q.lower().split())
-  best_doc = max(
-      KNOWLEDGE_BASE, key=lambda d: len(words.intersection(d.lower().split()))
-  )
-  return {
-      "question_sanitized": safe_q,
-      "retrieved_context": best_doc,
-      "note": (
-          "Connect your enterprise LLM provider via environment variables to"
-          " synthesize the final answer."
-      ),
-  }
+def ask_question(req: AskRequest):
+    sanitized_question = redact_pii(req.question)
+    matches = search_documents(sanitized_question, top_k=req.top_k)
+
+    return {
+        "question_sanitized": sanitized_question,
+        "retrieved_chunks": matches,
+        "note": "Connect your enterprise LLM provider (e.g., Azure OpenAI or local Ollama) to synthesize the final answer from retrieved_chunks.",
+    }
